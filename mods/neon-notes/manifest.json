@@ -1,0 +1,8 @@
+{
+  "id": "neon-notes",
+  "name": "Neon Notes",
+  "version": "1.0.0",
+  "api": 1,
+  "cosmetic": true,
+  "entry": "mod.wasm"
+}

@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rhythia</title>
+<style>
+html, body { margin: 0; height: 100%; background: #0b0710; overflow: hidden; }
+body { color: #e8d9ff; font: 14px/1.4 Ubuntu, Lato, system-ui, sans-serif; }
+#canvas { display: block; width: 100vw; height: 100vh; }
+#ui { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 14px; background: #0b0710; text-align: center; }
+#track { width: min(420px, 70vw); height: 8px; border: 1px solid #b06bff66; border-radius: 4px; overflow: hidden; }
+#fill { height: 100%; width: 0; background: #b06bff; transition: width .15s linear; }
+#msg { letter-spacing: .04em; }
+#credit { position: fixed; bottom: 12px; left: 0; right: 0; text-align: center; font-size: 12px; color: #9b7fc4; }
+#credit a { color: #c9a6ff; text-decoration: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="ui">
+  <div id="msg">Downloading map and audio data  0%</div>
+  <div id="track"><div id="fill"></div></div>
+</div>
+<div id="credit">port by apollo (u5sk on Discord) &middot; <a href="https://apollo44.lat" target="_blank" rel="noopener">apollo44.lat</a></div>
+<script>
+(function () {
+  "use strict";
+
+  var API_VERSION = 1;
+  var MAX_MEMORY = 16 * 1024 * 1024;
+  var PALETTE_SIZE = 9;
+  var HOST_IMPORTS = ["log", "set_note_color", "set_window_scale", "get_time_ms"];
+  var GAMEPLAY_IMPORTS = ["set_window_scale"];
+
+  var state = {
+    mods: [],
+    palette: new Array(PALETTE_SIZE).fill(null),
+    windowScale: 1000,
+    log: [],
+    ready: false,
+    error: ""
+  };
+
+  function byte(value) {
+    var n = Math.round(Number(value) || 0);
+    if (n < 0) return 0;
+    if (n > 255) return 255;
+    return n;
+  }
+
+  function decode(instance, ptr, len) {
+    var memory = instance.exports.memory;
+    if (!memory || !(memory.buffer instanceof ArrayBuffer)) return "";
+    var bytes = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  function addLog(modId, text) {
+    var line = modId + ": " + text;
+    state.log.push(line);
+    if (state.log.length > 200) state.log.shift();
+    if (window.console && console.log) console.log("[mod] " + line);
+  }
+
+  function buildImports(modId, instanceRef) {
+    return {
+      host: {
+        log: function (ptr, len) {
+          var instance = instanceRef.instance;
+          if (!instance) return;
+          addLog(modId, decode(instance, ptr, len));
+        },
+        set_note_color: function (index, r, g, b) {
+          var slot = index | 0;
+          if (slot < 0 || slot >= PALETTE_SIZE) return;
+          state.palette[slot] = [byte(r), byte(g), byte(b)];
+        },
+        set_window_scale: function (permille) {
+          var value = permille | 0;
+          if (value < 250 || value > 4000) return;
+          state.windowScale = value;
+        },
+        get_time_ms: function () {
+          return Date.now() | 0;
+        }
+      }
+    };
+  }
+
+  function inspect(module, mod) {
+    var imports = WebAssembly.Module.imports(module);
+    var used = [];
+    for (var i = 0; i < imports.length; i++) {
+      var entry = imports[i];
+      if (entry.module !== "host") throw new Error("imports from \"" + entry.module + "\" are not allowed");
+      if (HOST_IMPORTS.indexOf(entry.name) === -1) throw new Error("unknown host import \"" + entry.name + "\"");
+      if (entry.kind !== "function") throw new Error("host import \"" + entry.name + "\" must be a function");
+      if (GAMEPLAY_IMPORTS.indexOf(entry.name) !== -1) used.push(entry.name);
+    }
+    var exports = WebAssembly.Module.exports(module).map(function (e) { return e.name; });
+    if (exports.indexOf("on_frame") === -1) throw new Error("missing on_frame export");
+    if (exports.indexOf("memory") === -1) throw new Error("missing memory export");
+    if (exports.indexOf("api_version") !== -1) {
+      mod.versionProbe = true;
+    }
+    mod.usesGameplay = used.length > 0;
+    if (used.length > 0 && mod.cosmetic) {
+      mod.undeclared = true;
+    }
+    return mod;
+  }
+
+  function checkMemory(instance, mod) {
+    var memory = instance.exports.memory;
+    if (!memory) return;
+    if (memory.buffer.byteLength > MAX_MEMORY) throw new Error("memory above 16 MiB");
+    mod.memoryBytes = memory.buffer.byteLength;
+  }
+
+  async function loadMod(entry) {
+    var mod = {
+      id: entry.id,
+      name: entry.id,
+      cosmetic: true,
+      usesGameplay: false,
+      undeclared: false,
+      error: "",
+      memoryBytes: 0,
+      instance: null
+    };
+
+    try {
+      var base = "mods/" + entry.id + "/";
+      var manifestRes = await fetch(base + "manifest.json", { cache: "no-store" });
+      if (!manifestRes.ok) throw new Error("manifest " + manifestRes.status);
+      var manifest = await manifestRes.json();
+
+      if (manifest.id !== entry.id) throw new Error("manifest id does not match directory");
+      if (!manifest.entry || manifest.entry.indexOf("..") !== -1) throw new Error("unsafe entry path");
+      if (manifest.api !== API_VERSION) throw new Error("api " + manifest.api + " is not " + API_VERSION);
+
+      mod.name = manifest.name || manifest.id;
+      mod.cosmetic = manifest.cosmetic !== false;
+
+      var wasmRes = await fetch(base + manifest.entry, { cache: "no-store" });
+      if (!wasmRes.ok) throw new Error("wasm " + wasmRes.status);
+      var module = await WebAssembly.compile(await wasmRes.arrayBuffer());
+
+      inspect(module, mod);
+      var ref = { instance: null };
+      var instance = await WebAssembly.instantiate(module, buildImports(mod.id, ref));
+      ref.instance = instance;
+      checkMemory(instance, mod);
+      if (instance.exports.api_version) {
+        var reported = instance.exports.api_version() | 0;
+        if (reported !== API_VERSION) throw new Error("api " + reported + " is not " + API_VERSION);
+      }
+      mod.instance = instance;
+    } catch (err) {
+      mod.error = String(err && err.message ? err.message : err);
+      mod.instance = null;
+    }
+
+    state.mods.push(mod);
+    return mod;
+  }
+
+  async function load() {
+    try {
+      var res = await fetch("mods/index.json", { cache: "no-store" });
+      if (!res.ok) throw new Error("index " + res.status);
+      var index = await res.json();
+      var entries = index.mods || [];
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (!entry || !entry.id) continue;
+        if (entry.enabled === false) {
+          state.mods.push({ id: entry.id, name: entry.id, cosmetic: true, usesGameplay: false, disabled: true, error: "", memoryBytes: 0 });
+          continue;
+        }
+        await loadMod(entry);
+      }
+    } catch (err) {
+      state.error = String(err && err.message ? err.message : err);
+    }
+    state.ready = true;
+    return state;
+  }
+
+  function activeMods() {
+    return state.mods.filter(function (m) { return !m.disabled && !m.error; });
+  }
+
+  function frame(now) {
+    var mods = activeMods();
+    var ms = now | 0;
+    for (var i = 0; i < mods.length; i++) {
+      var mod = mods[i];
+      if (!mod.instance) continue;
+      try {
+        mod.instance.exports.on_frame(ms);
+      } catch (err) {
+        mod.error = String(err && err.message ? err.message : err);
+        mod.instance = null;
+      }
+    }
+  }
+
+  function report() {
+    var mods = state.mods.map(function (m) {
+      return {
+        id: m.id,
+        name: m.name,
+        cosmetic: m.cosmetic,
+        usesGameplay: !!m.usesGameplay,
+        undeclared: !!m.undeclared,
+        disabled: !!m.disabled,
+        error: m.error || "",
+        memoryBytes: m.memoryBytes || 0
+      };
+    });
+    var unranked = activeMods().some(function (m) { return m.usesGameplay || m.undeclared; });
+    return JSON.stringify({
+      ready: state.ready,
+      error: state.error,
+      mods: mods,
+      palette: state.palette,
+      windowScale: state.windowScale,
+      unranked: unranked,
+      log: state.log.slice(-40)
+    });
+  }
+
+  window.RhythiaMods = {
+    load: load,
+    frame: frame,
+    report: report,
+    get windowScale() { return state.windowScale; },
+    get unranked() {
+      return activeMods().some(function (m) { return m.usesGameplay || m.undeclared; });
+    }
+  };
+
+  if (document.readyState === "complete" || document.readyState === "interactive") {
+    load();
+  } else {
+    window.addEventListener("DOMContentLoaded", load);
+  }
+})();
+</script>
+<script>
+(function () {
+  "use strict";
+
+  var started = Date.now();
+  var logs = [];
+
+  function keep(line) {
+    logs.push(Date.now() - started + "ms " + line);
+    if (logs.length > 120) logs.shift();
+  }
+
+  ["log", "warn", "error", "info"].forEach(function (level) {
+    var original = console[level];
+    console[level] = function () {
+      var args = Array.prototype.map.call(arguments, function (a) {
+        if (typeof a === "string") return a;
+        try { return JSON.stringify(a); } catch (e) { return String(a); }
+      });
+      keep("[" + level + "] " + args.join(" ").slice(0, 600));
+      return original.apply(console, arguments);
+    };
+  });
+
+  window.addEventListener("error", function (e) {
+    keep("[windowerror] " + (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || 0));
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    keep("[rejection] " + String((e.reason && e.reason.message) || e.reason));
+  });
+
+  function state() {
+    var canvas = document.querySelector("canvas");
+    var status = document.getElementById("status");
+    return {
+      t: Date.now() - started,
+      title: document.title,
+      url: location.href,
+      canvas: canvas ? canvas.width + "x" + canvas.height : "no canvas",
+      isolated: globalThis.crossOriginIsolated === true,
+      sab: typeof SharedArrayBuffer !== "undefined",
+      statusVisible: status ? getComputedStyle(status).visibility : "none",
+      statusText: status ? status.innerText.replace(/\s+/g, " ").slice(0, 300) : "",
+      mods: window.RhythiaMods ? window.RhythiaMods.report() : "no RhythiaMods",
+      scripts: Array.prototype.map.call(document.scripts, function (s) { return s.src; }),
+      logs: logs.slice(-40)
+    };
+  }
+
+  function post(body, type, name) {
+    var url = "./report" + (name ? "?name=" + encodeURIComponent(name) : "");
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": type },
+      body: body
+    }).catch(function () {});
+  }
+
+  function capture(tag) {
+    var canvas = document.querySelector("canvas");
+    if (!canvas) return Promise.resolve();
+    return new Promise(function (resolve) {
+      requestAnimationFrame(function () {
+        try {
+          var copy = document.createElement("canvas");
+          copy.width = canvas.width;
+          copy.height = canvas.height;
+          copy.getContext("2d").drawImage(canvas, 0, 0);
+          var data = copy.toDataURL("image/png");
+          post(atob(data.split(",")[1]), "application/octet-stream", tag).then(resolve);
+        } catch (err) {
+          keep("[capture] " + err.message);
+          resolve();
+        }
+      });
+    });
+  }
+
+  function tick(seconds) {
+    post(JSON.stringify(state()), "application/json");
+    return capture("shot-" + seconds + "s");
+  }
+
+  function run() {
+    [8, 20, 35, 50].forEach(function (seconds) {
+      setTimeout(function () { tick(seconds); }, seconds * 1000);
+    });
+  }
+
+  if (document.readyState === "complete") run();
+  else window.addEventListener("load", run);
+})();
+
+</script>
+<script>
+(function () {
+  if (window.RhythiaRhmImport) return;
+  window.RhythiaRhmImport = true;
+
+  const endpoint = new URL("/rhythia-web/build/rhm", location.origin);
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Import .rhm";
+  button.title = "Import a modern Rhythia .rhm map, or drop one anywhere on the page";
+  Object.assign(button.style, {
+    position: "fixed",
+    right: "14px",
+    bottom: "14px",
+    zIndex: "10000",
+    padding: "8px 14px",
+    border: "1px solid #b06bff",
+    borderRadius: "6px",
+    background: "rgba(20, 8, 30, 0.88)",
+    color: "#e8d9ff",
+    font: "13px/1.2 Ubuntu, Lato, system-ui, sans-serif",
+    cursor: "pointer",
+    letterSpacing: "0.03em",
+  });
+
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".rhm";
+  input.style.display = "none";
+
+  const toast = document.createElement("div");
+  Object.assign(toast.style, {
+    position: "fixed",
+    left: "50%",
+    bottom: "24px",
+    transform: "translateX(-50%)",
+    zIndex: "10000",
+    padding: "10px 16px",
+    borderRadius: "6px",
+    background: "rgba(20, 8, 30, 0.94)",
+    border: "1px solid #b06bff",
+    color: "#f2e9ff",
+    font: "13px/1.35 Ubuntu, Lato, system-ui, sans-serif",
+    maxWidth: "70vw",
+    textAlign: "center",
+    display: "none",
+  });
+
+  function say(message, colour) {
+    toast.textContent = message;
+    toast.style.borderColor = colour || "#b06bff";
+    toast.style.display = "block";
+  }
+
+  async function upload(file) {
+    if (!file) return;
+    if (!/\.rhm$/i.test(file.name)) {
+      say("That is not an .rhm file.", "#ff6b6b");
+      return;
+    }
+    say("Importing " + file.name + "…");
+    try {
+      const response = await fetch(endpoint, { method: "POST", body: file });
+      if (!response.ok) {
+        say("Import failed: " + (await response.text()).trim(), "#ff6b6b");
+        return;
+      }
+      const result = await response.json();
+      say("Added " + result.name + " (" + result.notes + " notes). Reloading…", "#7dffb0");
+      setTimeout(() => location.reload(), 1600);
+    } catch (error) {
+      say("Import failed: " + error.message, "#ff6b6b");
+    }
+  }
+
+  button.addEventListener("click", () => input.click());
+  input.addEventListener("change", () => {
+    upload(input.files[0]);
+    input.value = "";
+  });
+
+  window.addEventListener("dragover", (event) => event.preventDefault());
+  window.addEventListener("drop", (event) => {
+    if (!event.dataTransfer || !event.dataTransfer.files.length) return;
+    if (!Array.from(event.dataTransfer.files).some((file) => /\.rhm$/i.test(file.name))) return;
+    event.preventDefault();
+    upload(Array.from(event.dataTransfer.files).find((file) => /\.rhm$/i.test(file.name)));
+  });
+
+  const mount = () => {
+    document.body.appendChild(button);
+    document.body.appendChild(input);
+    document.body.appendChild(toast);
+  };
+  if (document.body) mount();
+  else document.addEventListener("DOMContentLoaded", mount);
+})();
+</script>
+
+<script src="index.js"></script>
+<script>
+const CDN = 'https://cdn.jsdelivr.net/gh/3cfl/rhythia-web-port@v1/';
+const BASE = new URLSearchParams(location.search).get('base') || CDN;
+const PARTS = 8;
+const TOTAL = 98160000;
+const fill = document.getElementById('fill');
+const msg = document.getElementById('msg');
+const ui = document.getElementById('ui');
+(async () => {
+  const pieces = [];
+  let got = 0;
+  for (let i = 0; i < PARTS; i++) {
+    const name = 'parts/pck-' + String(i).padStart(2, '0') + '.bin';
+    const response = await fetch(BASE + name);
+    if (!response.ok) throw new Error(name + ': HTTP ' + response.status);
+    const piece = await response.blob();
+    pieces.push(piece);
+    got += piece.size;
+    fill.style.width = Math.min(100, got / TOTAL * 100).toFixed(1) + '%';
+    msg.textContent = 'Downloading map and audio data  ' + Math.round(got / TOTAL * 100) + '%';
+  }
+  msg.textContent = 'Starting engine...';
+  const pck = URL.createObjectURL(new Blob(pieces, { type: 'application/octet-stream' }));
+  const engine = new Engine({ args: [], canvasResizePolicy: 2, executable: BASE + 'index', mainPack: pck, focusCanvas: true });
+  await engine.startGame({ mainPack: pck });
+  ui.remove();
+})().catch((error) => {
+  msg.textContent = 'Failed to start: ' + error.message;
+  console.error(error);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "mods": [
+    { "id": "neon-notes", "enabled": true },
+    { "id": "wide-windows", "enabled": false }
+  ]
+}
