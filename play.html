@@ -446,7 +446,7 @@ body { color: #e8d9ff; font: 14px/1.4 Ubuntu, Lato, system-ui, sans-serif; }
 
 <script src="index.js"></script>
 <script>
-const CDN = 'https://cdn.jsdelivr.net/gh/3cfl/rhythia-web-port@v1/';
+const CDN = 'https://cdn.jsdelivr.net/gh/3cfl/rhythia-web-port@main/';
 const BASE = new URLSearchParams(location.search).get('base') || CDN;
 const PARTS = 8;
 const TOTAL = 98160000;
@@ -468,7 +468,7 @@ const ui = document.getElementById('ui');
   }
   msg.textContent = 'Starting engine...';
   const pck = URL.createObjectURL(new Blob(pieces, { type: 'application/octet-stream' }));
-  const engine = new Engine({ args: [], canvasResizePolicy: 2, executable: BASE + 'index', mainPack: pck, focusCanvas: true });
+  const engine = new Engine({ args: [], canvasResizePolicy: 2, executable: 'index', mainPack: pck, focusCanvas: true });
   await engine.startGame({ mainPack: pck });
   ui.remove();
 })().catch((error) => {
